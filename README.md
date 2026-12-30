@@ -13,7 +13,7 @@
 
 `Daily-Cleanup.ps1` deletes **only things that re-download or regenerate automatically** —
 shader caches, app-updater leftovers, browser caches, dev package caches, logs, crash dumps,
-error reports, the Recycle Bin — and caps restore-point storage so it can never balloon again.
+error reports and the Recycle Bin. Restore points are left alone.
 
 It was battle-tuned on a real gaming + development machine (NVIDIA + AMD GPU, WSL2, Docker,
 dozens of dev toolchains, Plex, game launchers) and proved itself in live runs:
@@ -43,7 +43,7 @@ FREED THIS RUN : 20.60 GB  <- first deep clean of a heavily-used machine
 | 5 | Windows system junk | WER reports, Windows Update downloads, Delivery Optimization, minidumps, thumbnails, WDI traces, Windows Sandbox leftovers, SystemTemp |
 | 6 | App logs & crash dumps | ZCode, Plex, Tailscale, qBittorrent, Wand, Hydra Launcher, Codex installer temp |
 | 7 | Dev package caches | npm, pip, NuGet, Yarn, Gradle, pnpm (prune), Playwright, Codex runtime |
-| 8 | Recycle bin + restore-point cap | Empties Recycle Bin; caps shadow storage at 10 GB keeping the newest restore point |
+| 8 | Recycle bin | Empties Recycle Bin; restore points are not touched (a low storage cap makes Windows drop the only one) |
 | 9 | (`-Deep`) DISM WinSxS component cleanup | The official supported way to shrink the component store |
 
 ## What it NEVER touches
@@ -55,7 +55,7 @@ FREED THIS RUN : 20.60 GB  <- first deep clean of a heavily-used machine
 - `C:\Program Files\WindowsApps` — Store apps
 - **All browser profiles, bookmarks, passwords, cookies, history, extensions, Service Worker logins** — only regenerable cache folders
 - Plex metadata, search indexes, `Everything.db`, session databases
-- Restore points — the newest one is always kept; all are deleted only if you pass `-Shadows`
+- Restore points — never touched; all are deleted only if you pass `-Shadows`
 - **Any installed app, SDK, or game**
 
 Process guards: paths belonging to **Codex** or **Windows Sandbox** are skipped entirely while those apps are running.
@@ -117,7 +117,7 @@ schtasks /Create /TN "Daily C Cleanup" /SC DAILY /ST 09:00 /RL HIGHEST /TR "powe
          50 MB  WER report queue
   skip     Codex running - .codex tmp kept
         232 MB  Hydra Launcher redist installers
-  capped   restore-point storage at 10 GB (newest restore point kept)
+  kept     restore points (managed by the ccc step crestore)
 ---------------------------------------------------------------------
   FREED THIS RUN : 0.70 GB
   Free now       : 1,733.19 GB   (was 1,732.48 GB)

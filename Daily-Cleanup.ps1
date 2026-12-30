@@ -66,46 +66,87 @@ New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $free0 = (Get-PSDrive C).Free
 $results = New-Object System.Collections.Generic.List[string]
 
-function Get-PathSize($p) {
-    if (-not (Test-Path -LiteralPath $p)) { return 0 }
-    $s = (Get-ChildItem -LiteralPath $p -Recurse -Force -File -EA SilentlyContinue |
-          Measure-Object -Property Length -Sum).Sum
-    if ($null -eq $s) { 0 } else { $s }
+# ---- bounded helpers (2026-11-22): nothing in this script may wait forever on a huge or live folder ----
+# Native tool run with a hard cap; on overrun the whole process tree is killed and the script moves on.
+function Invoke-DcBounded($file, $argList, $limitSec) {
+    try { $p = Start-Process -FilePath $file -ArgumentList $argList -WindowStyle Hidden -PassThru -ErrorAction Stop } catch { return $false }
+    if (-not $p.WaitForExit([int]$limitSec * 1000)) {
+        & taskkill.exe /F /T /PID $p.Id 2>&1 | Out-Null
+        return $false
+    }
+    return $true
 }
 
-# delete everything INSIDE a folder (folder itself kept; locked files skip silently)
-function Clear-Inside($label, $path) {
-    if (-not (Test-Path -LiteralPath $path)) { return }
+# one fast native wipe helper: removes everything INSIDE %1 (rd /s /q for folders, del /f for files; junctions are unlinked, never followed)
+$dcWipe = Join-Path $logDir 'dc-wipe.cmd'
+[IO.File]::WriteAllText($dcWipe, ((@(
+    '@echo off',
+    'set "T=%~1"',
+    'if not exist "%T%\" exit /b 0',
+    'for /f "delims=" %%i in (''dir /a:d /b "%T%" 2^>nul'') do rd /s /q "%T%\%%i" 2>nul',
+    'for /f "delims=" %%i in (''dir /a:-d /b "%T%" 2^>nul'') do del /f /q /a "%T%\%%i" 2>nul',
+    'exit /b 0'
+) -join "`r`n") + "`r`n"), [Text.Encoding]::ASCII)
+
+# size of a folder: .NET walk, junctions not followed, hard time budget (partial size on overrun)
+function Get-PathSize($p, $budgetMs = 20000) {
+    if (-not [IO.Directory]::Exists($p)) { return 0 }
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $total = [long]0
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'; $stack.Push($p)
+    while ($stack.Count -gt 0 -and $sw.ElapsedMilliseconds -lt $budgetMs) {
+        $d = $stack.Pop()
+        try {
+            foreach ($f in [IO.Directory]::EnumerateFiles($d)) { try { $total += (New-Object IO.FileInfo $f).Length } catch { } }
+            foreach ($s in [IO.Directory]::EnumerateDirectories($d)) {
+                try { if (-not ([IO.File]::GetAttributes($s) -band [IO.FileAttributes]::ReparsePoint)) { $stack.Push($s) } } catch { }
+            }
+        } catch { }
+    }
+    $total
+}
+
+# delete everything INSIDE a folder (folder itself kept; locked files skip silently; capped at $limitSec)
+function Clear-Inside($label, $path, $limitSec = 120) {
+    if (-not [IO.Directory]::Exists($path)) { return }
     $b = Get-PathSize $path
-    Get-ChildItem -LiteralPath $path -Force -EA SilentlyContinue |
-        Remove-Item -Recurse -Force -EA SilentlyContinue
+    [void](Invoke-DcBounded "$env:SystemRoot\System32\cmd.exe" ('/d /c ""{0}" "{1}""' -f $dcWipe, $path) $limitSec)
     $f = $b - (Get-PathSize $path)
     if ($f -gt 1MB) { $results.Add(("  {0,8:N0} MB  {1}" -f ($f/1MB), $label)) }
 }
 
-# delete only files older than N days (used for logs and C:\Temp)
+# delete only files older than N days (used for logs and C:\Temp); .NET walk, junctions not followed, 60 s budget
 function Clear-Older($label, $path, $days) {
-    if (-not (Test-Path -LiteralPath $path)) { return }
+    if (-not [IO.Directory]::Exists($path)) { return }
     $cut = (Get-Date).AddDays(-$days)
-    $b = 0
-    Get-ChildItem -LiteralPath $path -Recurse -Force -File -EA SilentlyContinue |
-      Where-Object { $_.LastWriteTime -lt $cut } | ForEach-Object {
-        $b += $_.Length
-        Remove-Item -LiteralPath $_.FullName -Force -EA SilentlyContinue
-      }
-    Get-ChildItem -LiteralPath $path -Recurse -Force -Directory -EA SilentlyContinue |
-      Sort-Object FullName -Descending | Where-Object {
-        -not (Get-ChildItem -LiteralPath $_.FullName -Force -EA SilentlyContinue | Select-Object -First 1)
-      } | Remove-Item -Force -EA SilentlyContinue
+    $b = [long]0
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $dirs = New-Object 'System.Collections.Generic.List[string]'
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'; $stack.Push($path)
+    while ($stack.Count -gt 0 -and $sw.ElapsedMilliseconds -lt 60000) {
+        $d = $stack.Pop(); if ($d -ieq 'C:\Temp\claude') { continue }   # work of running Claude sessions
+        $dirs.Add($d)
+        try {
+            foreach ($f in [IO.Directory]::EnumerateFiles($d)) {
+                try {
+                    $fi = New-Object IO.FileInfo $f
+                    if ($fi.LastWriteTime -lt $cut) { $len = $fi.Length; $fi.Attributes = 'Normal'; $fi.Delete(); $b += $len }
+                } catch { }
+            }
+            foreach ($s in [IO.Directory]::EnumerateDirectories($d)) {
+                try { if (-not ([IO.File]::GetAttributes($s) -band [IO.FileAttributes]::ReparsePoint)) { $stack.Push($s) } } catch { }
+            }
+        } catch { }
+    }
+    for ($i = $dirs.Count - 1; $i -ge 1; $i--) { try { [IO.Directory]::Delete($dirs[$i]) } catch { } }
     if ($b -gt 1MB) { $results.Add(("  {0,8:N0} MB  {1} (older than {2}d)" -f ($b/1MB), $label, $days)) }
 }
 
-# delete the folder itself if it exists
+# delete the folder itself if it exists (capped at 120 s)
 function Remove-Folder($label, $path) {
-    if (-not (Test-Path -LiteralPath $path)) { return }
+    if (-not [IO.Directory]::Exists($path)) { return }
     $b = Get-PathSize $path
-    Remove-Item -LiteralPath $path -Recurse -Force -EA SilentlyContinue
-    if (-not (Test-Path -LiteralPath $path) -and $b -gt 1MB) {
+    [void](Invoke-DcBounded "$env:SystemRoot\System32\cmd.exe" ('/d /c rd /s /q "{0}"' -f $path) 120)
+    if (-not [IO.Directory]::Exists($path) -and $b -gt 1MB) {
         $results.Add(("  {0,8:N0} MB  {1}" -f ($b/1MB), $label))
     }
 }
@@ -228,7 +269,8 @@ Clear-Older  'Defender support logs' 'C:\ProgramData\Microsoft\Windows Defender\
 Clear-Inside 'Thumbnail cache'       "$env:LOCALAPPDATA\Microsoft\Windows\Explorer"
 Remove-Item "$env:LOCALAPPDATA\Microsoft\Windows\Explorer\iconcache_*.db" -Force -EA SilentlyContinue
 Clear-Inside 'Delivery Optimization cache' "$env:LOCALAPPDATA\Microsoft\Windows\DeliveryOptimization\Cache"
-Delete-DeliveryOptimizationCache -Force -EA SilentlyContinue
+# guard: with dosvc disabled the cmdlet's internal throw is terminating and -EA cannot suppress it
+try { if ((Get-Service dosvc -EA SilentlyContinue).StartType -ne 'Disabled') { $dcDo = Start-Job -ScriptBlock { Delete-DeliveryOptimizationCache -Force -EA SilentlyContinue }; if (-not (Wait-Job $dcDo -Timeout 60)) { Stop-Job $dcDo }; Remove-Job $dcDo -Force -EA SilentlyContinue } } catch { }
 # Windows Update download cache: clear when idle; with -Deep stop services first
 if ($Deep) {
     Stop-Service wuauserv,bits,dosvc -Force -EA SilentlyContinue
@@ -245,7 +287,7 @@ if (-not (Is-Running 'WindowsSandbox|CmService')) {
 # Windows.old (only if present - removed the official DISM way)
 if (Test-Path 'C:\Windows.old') {
     Write-Host '  Windows.old found - removing superseded files via DISM...' -ForegroundColor Yellow
-    Dism.exe /Online /Cleanup-Image /SPSuperseded /NoPrompt 2>&1 | Out-Null
+    [void](Invoke-DcBounded "$env:SystemRoot\System32\Dism.exe" '/Online /Cleanup-Image /SPSuperseded /NoPrompt' 900)
 }
 
 #---------------- 6. App logs / crash dumps ----------------
@@ -285,7 +327,7 @@ Clear-Inside 'Yarn cache'          "$env:LOCALAPPDATA\Yarn\Cache"
 Clear-Inside 'dush search cache'   "$env:LOCALAPPDATA\dush\cache"
 $pnpm = (Get-Command pnpm -EA SilentlyContinue).Source
 if (-not $pnpm) { $pnpm = 'C:\ProgramData\chocolatey\bin\pnpm.exe' }
-if (Test-Path $pnpm) { & $pnpm store prune 2>&1 | Out-Null; $results.Add('  pruned   pnpm store (unreferenced packages)') }
+if (Test-Path $pnpm) { if (Invoke-DcBounded $pnpm 'store prune' 180) { $results.Add('  pruned   pnpm store (unreferenced packages)') } else { $results.Add('  skip     pnpm store prune exceeded 3 min and was stopped') } }
 if (-not $codexRunning) {
     Remove-Folder 'Codex runtime cache (re-provisions on next run)' "$env:USERPROFILE\.cache\codex-runtimes"
 } else { $results.Add('  skip     Codex running - codex-runtimes kept') }
@@ -294,22 +336,22 @@ Remove-Folder 'Playwright browsers (re-download on demand)' "$env:LOCALAPPDATA\m
 #---------------- 8. Recycle bin + shadow copies ----------------
 Write-Host ""
 Write-Host "[8/9] Recycle bin / shadow copies" -ForegroundColor Yellow
-Clear-RecycleBin -DriveLetter C -Force -EA SilentlyContinue
+$dcRb = Start-Job -ScriptBlock { Clear-RecycleBin -DriveLetter C -Force -EA SilentlyContinue }; if (-not (Wait-Job $dcRb -Timeout 60)) { Stop-Job $dcRb }; Remove-Job $dcRb -Force -EA SilentlyContinue
 if ($Shadows) {
-    vssadmin delete shadows /for=C: /all /quiet 2>&1 | Out-Null
-    vssadmin resize shadowstorage /for=C: /on=C: /maxsize=5GB 2>&1 | Out-Null
+    [void](Invoke-DcBounded "$env:SystemRoot\System32\vssadmin.exe" 'delete shadows /for=C: /all /quiet' 180)
+    [void](Invoke-DcBounded "$env:SystemRoot\System32\vssadmin.exe" 'resize shadowstorage /for=C: /on=C: /maxsize=5GB' 60)
     $results.Add('  deleted  all restore points (future usage capped at 5 GB)')
 } else {
-    # keep the NEWEST restore point, let Windows prune older ones to fit 10 GB
-    vssadmin resize shadowstorage /for=C: /on=C: /maxsize=10GB 2>&1 | Out-Null
-    $results.Add('  capped   restore-point storage at 10 GB (newest restore point kept)')
+    # restore points are managed only by the ccc step crestore (new point first, then the old ones go)
+    $results.Add('  kept     restore points (managed by the ccc step crestore)')
 }
 
 #---------------- 9. DEEP: WinSxS component store ----------------
 if ($Deep) {
     Write-Host ""
     Write-Host "[9/9] DEEP: DISM component store cleanup (a few minutes)..." -ForegroundColor Yellow
-    Dism.exe /Online /Cleanup-Image /StartComponentCleanup /NoPrompt 2>&1 | Out-Null
+    $dcDism = Start-Process -FilePath "$env:SystemRoot\System32\Dism.exe" -ArgumentList '/Online','/Cleanup-Image','/StartComponentCleanup','/NoPrompt' -WindowStyle Hidden -PassThru
+    if (-not $dcDism.WaitForExit(900000)) { try { $dcDism.Kill() } catch { }; Write-Host '  DISM exceeded 15 min - killed; the scheduled component cleanup still runs in the background.' -ForegroundColor Yellow }
     $results.Add('  deep     DISM StartComponentCleanup executed')
 }
 
@@ -334,5 +376,5 @@ Write-Host "Log saved: $logFile"
 if ($PauseAtEnd) {
     Write-Host ""
     Write-Host "Press Enter to close this window..." -ForegroundColor Cyan
-    [void](Read-Host)
+    $dcEnd=[Diagnostics.Stopwatch]::StartNew(); while ($dcEnd.Elapsed.TotalSeconds -lt 120) { try { if ($Host.UI.RawUI.KeyAvailable) { [void]$Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown'); break } } catch { break }; Start-Sleep -Milliseconds 200 }
 }
